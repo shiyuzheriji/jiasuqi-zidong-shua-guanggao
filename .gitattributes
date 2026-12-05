@@ -1,0 +1,11 @@
+* text=auto
+
+# Windows 启动脚本必须保留 UTF-8 BOM + CRLF，交给 git 转换会出乱码
+*.ps1 -text
+*.bat -text
+
+# 二进制
+*.png binary
+*.jpg binary
+*.zip binary
+*.apk binary
