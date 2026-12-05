@@ -6,15 +6,59 @@
 要写系统属性就先调 ensure_root()。
 """
 import os
+import socket
 import subprocess
 import time
 
+from .. import OUT_DIR
 from .. import config as cfg
 from ..procs import run
 from . import emulator
 from .config import CONFIG, log
 
-_PRIVATE = {"ready": False}
+_PRIVATE = {"ready": False, "port": None}
+_SERVER_LOG = os.path.join(OUT_DIR, "adb_server.log")
+_DEFAULT_PORT = 5037
+
+
+def _port_up(port, host="127.0.0.1", timeout=1.0):
+    """端口上真的有东西在监听吗 —— 不靠「命令返回 0」猜，直接连一下。"""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _clear_adb_env():
+    """启动前先清掉继承来的 adb 环境变量。
+
+    12-05 13:44 用户自己点「刷时长」时的现场：进程刚起来 0 秒就报
+    `cannot start server on remote host` —— 这是**外部环境**里残留了
+    ADB_SERVER_SOCKET 才会出现的报错（设了它就只肯连、不肯起 server）。
+    所以每次都由我们自己决定端口，不接受继承。
+    """
+    os.environ.pop("ADB_SERVER_SOCKET", None)
+    os.environ.pop("ANDROID_ADB_SERVER_PORT", None)
+
+
+def _adb_raw(adb, port, args, timeout=30):
+    """用指定端口跑一条 adb 命令，输出落到**常驻**文件里。
+
+    不能用 procs.run 的临时文件：daemon 会继承这个句柄，文件一删它下次写
+    日志就崩（这正是「每次调用都 daemon not running」的老病根）。这里用
+    output/adb_server.log，只追加、不删除，句柄永远有效，还顺便留下现场。
+    """
+    try:
+        os.makedirs(os.path.dirname(_SERVER_LOG), exist_ok=True)
+        with open(_SERVER_LOG, "ab") as f:
+            f.write(("\n$ adb -P %d %s\n" % (port, " ".join(args))).encode("utf-8"))
+            f.flush()
+            return run([adb, "-P", str(port)] + list(args), timeout=timeout,
+                       stdout=f, stderr=f)
+    except Exception as e:
+        log("  ! adb 调用失败：%s" % e)
+        return None
 
 
 def start_private_server(adb, force=False):
@@ -22,32 +66,58 @@ def start_private_server(adb, force=False):
 
     12-05 11:52 实测：MuMu 启动/重启实例的那几分钟里，5037 上的 adb server
     会被反复掐掉 —— 每次调用都打印「daemon not running; starting now at
-    tcp:5037」，devices 永远是空的，等满 240 秒直接失败（用户每次自己点都
-    是这样，而我 11:57 那次又好了）。换到 5038 后，同一时刻一切正常。
+    tcp:5037」，devices 永远是空的，等满 240 秒直接失败。
 
-    设置 ADB_SERVER_SOCKET 后 adbutils / uiautomator2 也会走这个端口
-    （实测 import 之后再设也生效），所以整条链路只有我们一个 server。
+    12-05 15:38 又踩了一次：命令返回了，但 5038 上其实没人在听，于是后面
+    每条 adb 都报 `cannot start server on remote host`。所以这里不信返回码，
+    **起完必须连得上端口才算成功**；连不上就再起一次，仍不行就干脆退回
+    5037（那里起码还能碰运气，总比一直空转 240 秒强）。
     """
-    if _PRIVATE["ready"] and not force:
+    port = int(CONFIG["adb_server_port"])
+    if _PRIVATE["ready"] and not force and _port_up(port):
         return
-    port = CONFIG["adb_server_port"]
+    if not force and _PRIVATE["ready"] and _PRIVATE["port"] == _DEFAULT_PORT:
+        return
+
+    _clear_adb_env()                      # 先清，确保是本进程在决定端口
+
+    if force or not _port_up(port):
+        for attempt in (1, 2):
+            _adb_raw(adb, port, ["kill-server"], timeout=20)
+            time.sleep(0.6)
+            _adb_raw(adb, port, ["start-server"], timeout=45)
+            for _ in range(16):           # 最多等 8 秒让 daemon 把端口 bind 上
+                if _port_up(port):
+                    break
+                time.sleep(0.5)
+            if _port_up(port):
+                break
+            log("  ! 专属端口 %d 第 %d 次没起来，再试一次…" % (port, attempt))
+
+    if _port_up(port):
+        os.environ["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:%d" % port
+        # adbutils 只认 ANDROID_ADB_SERVER_PORT，而且是在 import 那一刻构造
+        # 全局 AdbClient 时读的 —— 两个都要设，否则它仍去连 5037。
+        os.environ["ANDROID_ADB_SERVER_PORT"] = str(port)
+        _PRIVATE.update(ready=True, port=port)
+        log("adb server 用独立端口 %d（已确认在监听）" % port)
+    else:
+        _PRIVATE.update(ready=True, port=_DEFAULT_PORT)
+        log("⚠ 专属端口 %d 起不来，退回默认 5037 —— 可能被别的工具（GlideX 等）干扰"
+            % port)
+        log("  详细原因见 output\\adb_server.log")
+
+    # adbutils 的全局实例在 import 时就定了端口，这里同步一次，省得它偷偷回 5037
     try:
-        # 必须自己起：设了 ADB_SERVER_SOCKET 的客户端只肯「连」，不肯「起」
-        # （会报 cannot start server on remote host）。
-        # 输出必须丢给 NUL：daemon 会继承这里的句柄，如果继承我们收输出的
-        # 临时文件（用完就删），它下一次写日志就会崩 —— 那正是「每次调用都
-        # daemon not running」的成因。
-        run([adb, "-P", str(port), "start-server"], timeout=60,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import adbutils
+        adbutils.adb._BaseClient__port = _PRIVATE["port"] or port
     except Exception:
         pass
-    os.environ["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:%d" % port
-    # adbutils 只认 ANDROID_ADB_SERVER_PORT，而且是在 import 那一刻构造全局
-    # AdbClient 时读的 —— 两个都要设，否则它仍去连 5037（那边没人监听，
-    # 报 10061 拒绝连接）。
-    os.environ["ANDROID_ADB_SERVER_PORT"] = str(port)
-    _PRIVATE["ready"] = True
-    log("adb server 用独立端口 %d（避开 5037 上被反复重启的那个）" % port)
+
+
+def effective_port():
+    """当前实际在用的 adb 端口（测试与诊断用）。"""
+    return _PRIVATE["port"] or int(CONFIG["adb_server_port"])
 
 
 def shell(adb, cmd, timeout=30):
@@ -86,7 +156,16 @@ def ensure_root(adb):
 
 
 def devices(adb, timeout=20):
-    """返回 {serial: state}，例如 {'127.0.0.1:16384': 'device'}。"""
+    """返回 {serial: state}，例如 {'127.0.0.1:16384': 'device'}。
+
+    每次调用前顺手确认 server 还活着：daemon 被别的工具掐掉后，adb 只会
+    一直报 `cannot start server on remote host`，devices 永远是空 —— 与其
+    空转 240 秒，不如当场重起一个。
+    """
+    port = _PRIVATE["port"]
+    if port and port != _DEFAULT_PORT and not _port_up(port):
+        log("  adb server 掉了，重新拉起（端口 %d）…" % port)
+        start_private_server(adb, force=True)
     try:
         out = run([adb, "devices"], capture_output=True, timeout=timeout).stdout
     except Exception:
@@ -175,7 +254,8 @@ def ensure_ready(adb):
             run([adb, "disconnect", want], capture_output=True, timeout=20)
         r = run([adb, "connect", want], capture_output=True, timeout=20)
         note = ((r.stdout or b"").decode("utf-8", "ignore")
-                + (r.stderr or b"").decode("utf-8", "ignore")).strip().replace("\n", " ")
+                + (r.stderr or b"").decode("utf-8", "ignore")).strip()
+        note = " ".join(note.split())          # 压掉 \r 与换行，日志才不会被截断成半句
 
         # adb server 自己可能已经僵了：连了 30 秒还没结果就重启一次 server。
         # 但**只在列表完全是空的时候**才动它 —— devices 里已经有东西（哪怕是
@@ -186,11 +266,6 @@ def ensure_ready(adb):
         if not killed and elapsed > 30 and not devs:
             killed = True
             log("  adb 30 秒没连上且列表为空，重启自己的 adb server 再试…")
-            try:
-                run([adb, "-P", str(CONFIG["adb_server_port"]), "kill-server"],
-                    capture_output=True, timeout=20)
-            except Exception:
-                pass
             _PRIVATE["ready"] = False
             start_private_server(adb, force=True)
 
@@ -209,7 +284,8 @@ def ensure_ready(adb):
         # 心跳：前 3 次每次都报，之后每 5 次或内容有变化时报，避免刷屏又不至于静止
         idx = int(elapsed / 3) + 1
         if idx <= 3 or idx % 5 == 0 or note != note_prev:
-            log("  [%.0fs] %s%s" % (elapsed, note[:90] if note else "无输出",
+            shown = note if len(note) <= 140 else note[:137] + "…"
+            log("  [%.0fs] %s%s" % (elapsed, shown if note else "无输出",
                                     "（devices 为空）" if not devs else
                                     "（devices: %s）" % ", ".join(
                                         "%s=%s" % (k, v) for k, v in sorted(devs.items()))))
@@ -283,7 +359,7 @@ def _u2_connect(adb):
     # 建好），这里直接把端口掰到我们的专属端口上。
     try:
         import adbutils
-        adbutils.adb._BaseClient__port = CONFIG["adb_server_port"]
+        adbutils.adb._BaseClient__port = effective_port()
     except Exception:
         pass
     last = None

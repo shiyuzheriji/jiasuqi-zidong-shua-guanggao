@@ -354,10 +354,12 @@ def cmd_diagnose():
 
     print("== adb ==")
     if adb and os.path.exists(adb) and serial != "（未配置）":
-        from .adb import start_private_server
+        from .adb import start_private_server, effective_port
         start_private_server(adb)          # 诊断也要走同一个专属端口，否则看到的是假现场
         devs = adb_devices(adb)
-        print("  server端口 : %d（专属，不受 5037 上其它工具影响）" % CONFIG["adb_server_port"])
+        print("  server端口 : %d%s" % (effective_port(),
+                                     "（专属）" if effective_port() != 5037
+                                     else "（已退回默认，说明专属端口起不来）"))
         print("  devices    : %s" % (
             ", ".join("%s=%s" % (k, v) for k, v in sorted(devs.items())) or "（空）"))
         host, port = _host_port(serial)
@@ -366,6 +368,14 @@ def cmd_diagnose():
         print("  本次可用   : %s" % ("是" if devs.get(serial) == "device" else
                                      ("是（换用 %s）" % next((s for s in sorted(devs) if devs[s] == "device"), "")
                                       if any(v == "device" for v in devs.values()) else "否")))
+        slog = os.path.join(ROOT, "output", "adb_server.log")
+        if os.path.exists(slog):
+            print("  adb 服务日志: %s（最后 5 行）" % slog)
+            try:
+                for line in open(slog, encoding="utf-8", errors="replace").read().splitlines()[-5:]:
+                    print("    " + line)
+            except Exception:
+                pass
     else:
         print("  （adb_path / serial 没配好，跳过）")
 
