@@ -193,7 +193,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\外星仔一键工具.ps1 
 说明客户端连的 adb server 端口上没有服务。本仓库已把 adb server 固定到 5038 并自己拉起，且 `adbutils` 认的是环境变量 `ANDROID_ADB_SERVER_PORT`（不是 `ADB_SERVER_SOCKET`），代码里两个都设了。若仍出现，检查是否有别的工具在抢 5037（ASUS GlideX、手机助手、Scrcpy 等）。
 
 **Q：`adb devices` 一直是空、日志里每次都是 `daemon not running; starting now`？**
-典型的「两套 adb 互杀」：不同版本的 adb 检测到 server 版本不一致就会杀掉对方。把 `GlideXService` / 其它助手类软件的 adb 服务设为手动，或依赖本项目的专属端口方案。
+两种原因，都已内置处理：
+① **两套 adb 互杀** —— 不同版本的 adb 检测到 server 版本不一致就会杀掉对方（典型是 ASUS GlideX 31.x 与 MuMu 36.x 共存）。本项目固定用专属端口 5038，不碰公用的 5037。
+② **adb 服务端启动时写不了 `%TEMP%\adb.log` 就自杀** —— 表现为客户端反复 `daemon not running`、`devices` 永远为空，等满 240 秒。本项目把 `ANDROID_ADB_LOG_PATH` 指向 `output\adb_daemon.log`，并在 `%TEMP%` 不可写时把 `TEMP/TMP` 换到 `output\_tmp`；起不来时还会打印 `output\adb_daemon.log` 最后 10 行。
+
+**Q：一直提示「外星仔 15 秒没上前台（前台是 app.lawnchair）」/「✗ 三次都没能把外星仔拉到主界面」？**
+这是 MuMu 的**「应用保活」**造成的：开着它时，MuMu 会给每个新启动的 App 分配一块独立虚拟屏（`mumuscreenNNN`，displayId 是 2、3、4…），而 adb 的 uiautomator 只能看到 displayId=0（MuMu 桌面），所以脚本怎么拉都「看不见」App。拿其它游戏做对照也会被分到新屏，不是本 App 的问题。
+脚本现在开跑前会自动执行 `MuMuManager.exe setting -v 0 -k app_keptlive -val false`（注意 `-val` 只认 `false`，写 `0` 会报 `player setting value invalid`）。**改完必须把 MuMu 完全退出再打开**。也可以在 MuMu 里手动关：设置 → 其他 → 应用保活。
+顺带一提：若 `resolution_mode` 是 `tablet.1`，冷启动会固定 1920×1080 横屏，建议改成 `phone.1`（1080×1920）。
 
 **Q：模拟器要不要先手动打开？**
 不用。脚本会自己拉起（也支持冷启动，冷启动时会有一段「MuMu 主程序 90s 内未就绪」的噪音警告，但实例通常 10 秒就起来了，可以直接忽略）。
@@ -236,6 +243,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\外星仔一键工具.ps1 
 ---
 
 ## 更新日志
+
+### v1.1.1（2026-12-06）
+- 修复 adb 服务端因写不了 `%TEMP%\adb.log` 而自杀的问题：改用 `ANDROID_ADB_LOG_PATH` → `output\adb_daemon.log`，`%TEMP%` 不可写时切换 `TEMP/TMP`。
+- 新增 `ensure_keep_alive_off()`：自动关掉 MuMu「应用保活」，避免 App 被挪到 adb 看不见的虚拟屏（这是「永远找不到入口」的真因）。
+- 启动 App 改为最多 15 秒每秒轮询前台包名，不再因冷启动慢而误按返回键关掉 App。
+- 新增「App 不在 0 号屏」的显式告警，并提示需完全重启 MuMu。
 
 ### v1.1（2026-12）
 - 修复 adb 反复被重启导致的「devices 永远为空」：专属 server 端口 5038，并同步 `ANDROID_ADB_SERVER_PORT`。

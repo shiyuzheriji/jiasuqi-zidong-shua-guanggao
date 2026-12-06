@@ -8,12 +8,13 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
 import time
 
 from .. import config as cfg
 from . import emulator, progress, state, ui, update
-from .adb import connect, devices as adb_devices, ensure_ready
+from .adb import connect, devices as adb_devices, ensure_keep_alive_off, ensure_ready
 from .config import CONFIG, log
 
 RUN_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
@@ -82,6 +83,102 @@ def acquire_lock():
     return True
 
 
+def app_display_ids(d):
+    """外星仔的任务开在哪几块屏上（Android 的 displayId）。
+
+    12-06 实测：MuMu 12 的「标签页/分屏」模式会给每个 App 新建一块**虚拟屏幕**
+    （dumpsys activity 里 displayId=2/3/4…，每启动一次就多一块），而 adb 的
+    uiautomator 只能看到 displayId=0（MuMu 游戏中心桌面）——于是脚本永远
+    找不到「看广告」。这个函数只用来在开跑前把话说清楚，而不是让用户等 5 分钟。
+    """
+    pkg = CONFIG["package"]
+    try:
+        out = d.shell(
+            "dumpsys activity activities | grep -E 'displayId=|ActivityRecord.*%s'" % pkg
+        ).output
+    except Exception:
+        return set()
+    ids, cur = set(), None
+    for line in (out or "").splitlines():
+        m = re.search(r"displayId=(\d+)", line)
+        if m:
+            cur = int(m.group(1))
+            continue
+        if cur is not None and pkg in line and "ActivityRecord" in line:
+            ids.add(cur)
+    return ids
+
+
+def _warn_off_screen(d):
+    """App 被 MuMu 开到了非 0 号屏时，给出能直接照做的提示。
+
+    12-06 实测：MuMu 开着「应用保活」时，会给每个 App 新建一块虚拟屏幕
+    （mumuscreenNNN，displayId=2/3/4…），adb 的 uiautomator 只看得到
+    displayId=0（MuMu 桌面），于是点不到任何控件。
+    """
+    ids = app_display_ids(d)
+    if not ids or ids == {0}:
+        return
+    log("⚠ 外星仔被开在了 %s 号屏上，而 adb 只能操作 0 号屏（MuMu 桌面）。" %
+        "、".join(str(i) for i in sorted(ids)))
+    log("  这是 MuMu 的「应用保活」造成的：它会把 App 挪到独立虚拟屏上继续跑。")
+    log("  脚本已经会尝试自动关掉这个开关（MuMuManager setting -k app_keptlive -val false），")
+    log("  但关完必须重启一次模拟器才生效 —— 请把 MuMu 完全退出后重新打开，再跑菜单 1。")
+
+
+def enter_app(d, tries=3):
+    """把外星仔拉到主界面 —— 不管它现在是没启动、在广告页、还是在桌面。
+    12-06 实测（用户「每次自己启动都出问题」的场景之一）：冷启动模拟器后
+    `d.app_start()` 要 6~10 秒才真正上前台，而脚本只等 4 秒就判定「没上来」，
+    接着按返回键想退回主界面 —— 结果按在 App 的「确定要退出吗？」上，
+    点「取消」反而把 App 关掉，前台只剩 Lawnchair 桌面，后面必然
+    「✗ 未找到「看广告」入口」。所以这里必须：
+    起 → **轮询等它真的到前台** → 清弹窗 → 前台是本 App 才敢按返回键穿透。
+    """
+    pkg = CONFIG["package"]
+    for i in range(1, tries + 1):
+        try:
+            d.app_start(pkg)
+        except Exception:
+            pass
+
+        # 等它真的上前台（冷启动第一次最慢），别用固定 sleep 猜
+        appeared = False
+        cur = {}
+        t0 = time.time()
+        while time.time() - t0 < 15:
+            time.sleep(1)
+            try:
+                cur = d.app_current()
+            except Exception:
+                cur = {}
+            if (cur.get("package") or "") == pkg:
+                appeared = True
+                break
+        act = (cur.get("activity") or "").split(".")[-1]
+
+        ui.dismiss_popups(d)
+        if ui.is_main(d):
+            return True
+
+        if appeared:
+            # 前台是本 App 但停在广告页 / 落地页 / 任务页 → 穿透回主界面
+            log("  前台停在 %s，先退回主界面" % (act or "未知页"))
+            ui.close_landing(d)
+            ui.punch_home(d)
+            ui.dismiss_popups(d)
+            if ui.is_main(d):
+                return True
+        else:
+            fg = (cur.get("package") or "") or "?"
+            log("  外星仔 15 秒没上前台（前台是 %s），再拉起一次（第 %d 次）" % (fg, i))
+            try:
+                d.shell("monkey -p %s -c android.intent.category.LAUNCHER 1" % pkg)
+            except Exception:
+                pass
+    return ui.is_main(d)
+
+
 def run_round(d, adb, serial):
     """跑一轮，返回 (状态, 快照)。状态：ok 成功 / done 已刷满 / fail 失败 / error 接口不通。"""
     ui.dismiss_popups(d)
@@ -91,7 +188,7 @@ def run_round(d, adb, serial):
     if not before["ok"]:
         return "error", before
 
-    if not ui.ensure_on_ads_page(d):
+    if not ui.ensure_on_ads_page(d, timeout=12):
         if progress.all_done(before["stages"]):
             return "done", before
         log("  ✗ 不在「看广告」页面")
@@ -482,6 +579,8 @@ def main():
         log("  两边都会显示连不上模拟器。等那个跑完，或先关掉它再开这个。")
         return 1
 
+    ensure_keep_alive_off()
+
     d, adb = connect()
 
     if args.dry_run:
@@ -489,21 +588,10 @@ def main():
         return
 
     log("启动 app…")
-    d.app_start(CONFIG["package"])
-    time.sleep(5)
-
-    # 上一轮异常中断可能把前台留在广告页 / 落地页。实测 d.app_start() 只是把那个
-    # Activity 拉回前台，并不会回到主界面 —— 不先穿透回来，后面一定找不到入口。
-    if not ui.is_main(d):
-        cur_act = ""
-        try:
-            cur_act = d.app_current().get("activity", "")
-        except Exception:
-            pass
-        log("  前台停在 %s，先退回主界面" % (cur_act.split(".")[-1] or "未知页"))
-        ui.close_landing(d)
-        ui.punch_home(d)
-        ui.dismiss_popups(d)
+    if not enter_app(d):
+        _warn_off_screen(d)
+        log("✗ 三次都没能把外星仔拉到主界面")
+        return
 
     done_today = False     # 今天额度是否已全部看完 → 决定以后还要不要补跑
     snapshot = None        # 进度快照，便于知道上次停在哪

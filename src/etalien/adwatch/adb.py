@@ -18,7 +18,43 @@ from .config import CONFIG, log
 
 _PRIVATE = {"ready": False, "port": None}
 _SERVER_LOG = os.path.join(OUT_DIR, "adb_server.log")
+_DAEMON_LOG = os.path.join(OUT_DIR, "adb_daemon.log")
+_TMPDIR = os.path.join(OUT_DIR, "_tmp")
 _DEFAULT_PORT = 5037
+
+
+def _prepare_child_env():
+    """给 adb 子进程准备「一定能写」的临时目录与 daemon 日志路径。
+
+    12-06 实测（用户机器上每次自己点都复发的那个毛病）：
+        F adb : main.cpp:55 cannot open C:\\Users\\ASUS\\AppData\\Local\\Temp\\adb.log
+    adb daemon 启动时要把 stdout/stderr 重定向到 %TEMP%\\adb.log，打不开就
+    FATAL 自杀 —— 客户端于是每次都打印「daemon not running; starting now at
+    tcp:5037」、devices 永远为空，脚本只能空等 240 秒。原因可能是那个文件被
+    残留进程占着、ACL 坏了，或被杀软锁了。
+
+    对策两条，都做：
+      ① ANDROID_ADB_LOG_PATH 把 daemon 日志指到仓库 output 目录（adb 36.0.0
+         实测认这个变量，daemon 能正常起来）；
+      ② 顺手探一下 %TEMP% 能不能写，不能写就整体换成 output\\_tmp。
+    """
+    os.makedirs(_TMPDIR, exist_ok=True)
+    os.environ["ANDROID_ADB_LOG_PATH"] = _DAEMON_LOG
+    temp = os.environ.get("TEMP") or ""
+    writable = False
+    if temp:
+        probe = os.path.join(temp, "_adb_probe_%d.tmp" % os.getpid())
+        try:
+            with open(probe, "wb") as f:
+                f.write(b"x")
+            os.remove(probe)
+            writable = True
+        except Exception:
+            writable = False
+    if not writable:
+        os.environ["TEMP"] = _TMPDIR
+        os.environ["TMP"] = _TMPDIR
+        log("⚠ 系统临时目录不可写（%s），改用 %s" % (temp or "未设置", _TMPDIR))
 
 
 def _port_up(port, host="127.0.0.1", timeout=1.0):
@@ -74,38 +110,55 @@ def start_private_server(adb, force=False):
     5037（那里起码还能碰运气，总比一直空转 240 秒强）。
     """
     port = int(CONFIG["adb_server_port"])
-    if _PRIVATE["ready"] and not force and _port_up(port):
+    if _PRIVATE["ready"] and not force and _port_up(_PRIVATE["port"] or port):
         return
     if not force and _PRIVATE["ready"] and _PRIVATE["port"] == _DEFAULT_PORT:
         return
 
-    _clear_adb_env()                      # 先清，确保是本进程在决定端口
+    _prepare_child_env()                  # 先保证 daemon 有地方写日志（这是真凶）
+    _clear_adb_env()                      # 再清掉继承来的端口设定
 
-    if force or not _port_up(port):
-        for attempt in (1, 2):
-            _adb_raw(adb, port, ["kill-server"], timeout=20)
+    def _try_start(p, tries=2):
+        """起 daemon 并确认端口真的在监听；成功返回 True。"""
+        if _port_up(p):
+            return True
+        for attempt in range(1, tries + 1):
+            _adb_raw(adb, p, ["kill-server"], timeout=20)
             time.sleep(0.6)
-            _adb_raw(adb, port, ["start-server"], timeout=45)
+            _adb_raw(adb, p, ["start-server"], timeout=45)
             for _ in range(16):           # 最多等 8 秒让 daemon 把端口 bind 上
-                if _port_up(port):
-                    break
+                if _port_up(p):
+                    return True
                 time.sleep(0.5)
-            if _port_up(port):
-                break
-            log("  ! 专属端口 %d 第 %d 次没起来，再试一次…" % (port, attempt))
+            log("  ! 端口 %d 第 %d 次没起来，再试一次…" % (p, attempt))
+        return _port_up(p)
 
-    if _port_up(port):
+    # 阶梯：专属端口 → 默认 5037（那边可能已经有 MuMu/别家起的健康 daemon）
+    chosen = None
+    if _try_start(port):
+        chosen = port
+    elif _try_start(_DEFAULT_PORT):
+        chosen = _DEFAULT_PORT
+        log("⚠ 专属端口 %d 起不来，改用 5037 —— 可能被别的工具（GlideX 等）干扰" % port)
+    else:
+        chosen = _DEFAULT_PORT
+        log("✗ 5038 与 5037 都起不来。最后 10 行 daemon 日志：")
+        try:
+            lines = open(_DAEMON_LOG, encoding="utf-8", errors="replace").read().splitlines()
+            for line in lines[-10:]:
+                log("    " + line)
+        except Exception:
+            pass
+
+    if chosen == port:
         os.environ["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:%d" % port
         # adbutils 只认 ANDROID_ADB_SERVER_PORT，而且是在 import 那一刻构造
         # 全局 AdbClient 时读的 —— 两个都要设，否则它仍去连 5037。
         os.environ["ANDROID_ADB_SERVER_PORT"] = str(port)
-        _PRIVATE.update(ready=True, port=port)
         log("adb server 用独立端口 %d（已确认在监听）" % port)
     else:
-        _PRIVATE.update(ready=True, port=_DEFAULT_PORT)
-        log("⚠ 专属端口 %d 起不来，退回默认 5037 —— 可能被别的工具（GlideX 等）干扰"
-            % port)
-        log("  详细原因见 output\\adb_server.log")
+        os.environ["ANDROID_ADB_SERVER_PORT"] = str(_DEFAULT_PORT)
+    _PRIVATE.update(ready=True, port=chosen)
 
     # adbutils 的全局实例在 import 时就定了端口，这里同步一次，省得它偷偷回 5037
     try:
@@ -215,6 +268,25 @@ def _host_port(serial):
     return None, None
 
 
+def _candidates(want, span=2):
+    """MuMu 的 adb 端口会漂移：16384 被别的实例占走时会换到 16385/16383。
+
+    这是从 AzurLaneAutoScript 抄来的思路（它的 adb_connect 里对 MuMu12
+    做了 ±1/±2 的暴力 connect）。这里只挑**端口确实在监听**的候选，不做无脑扫。
+    """
+    host, port = _host_port(want)
+    if not port:
+        return []
+    out = []
+    for d in (1, -1, 2, -2):
+        p = port + d
+        if p <= 0 or p > 65535:
+            continue
+        if _port_open(host, p, timeout=0.3):
+            out.append("%s:%d" % (host, p))
+    return out
+
+
 def ensure_ready(adb):
     """确保：模拟器在跑 → adb 可连 → OAID / 品牌属性已注入。
 
@@ -235,6 +307,7 @@ def ensure_ready(adb):
     t0 = time.time()
     note_prev = ""
     killed = False
+    shifted = False
     recovered = False
     adopted = None
     while time.time() - t0 < CONFIG["mumu_boot_timeout"]:
@@ -248,6 +321,16 @@ def ensure_ready(adb):
                 log("⚠ 配置的 %s 连不上，改用已就绪的 %s" % (want, serial))
             log("adb 已就绪（%.0fs，%s）" % (elapsed, serial))
             break
+
+        # 端口漂移：MuMu 发现 16384 被占会自己换端口，配置里的 serial 就永远连不上。
+        # 45 秒还没设备时试一下邻近端口（只在真有人监听时才试）。
+        if not shifted and elapsed > 45 and not devs:
+            shifted = True
+            cands = _candidates(want)
+            if cands:
+                for cand in cands:
+                    run([adb, "connect", cand], capture_output=True, timeout=20)
+                log("  配置的 %s 连不上，试了邻近端口：%s" % (want, ", ".join(cands)))
 
         # 上次运行留下的连接，实例已换、它起不来 —— 先掐掉再重连
         if devs.get(want) in ("offline", "unauthorized"):
@@ -327,25 +410,6 @@ def ensure_ready(adb):
         time.sleep(4)
     log("⚠ OAID 环境异常（brand=%r, oaid=%r）—— 广告可能无填充" % (brand, oaid[:12]))
 
-    # 3) 注入 OAID 与品牌属性（MuMu 每次重启都会还原 ro.*），带重试验证。
-    #    冷启动时系统可能还没就绪，命令会返回空 → 靠重试兜住。
-    if not ensure_root(adb):
-        log("⚠ 拿不到 adb root，品牌属性刷不进去 —— 广告多半无填充")
-    oaid_value = cfg.oaid()
-    brand = oaid = ""
-    for i in range(8):
-        shell(adb, "setprop persist.oaid %s" % oaid_value)
-        for k in CONFIG["brand_props"]:
-            shell(adb, "/data/adb/ksud resetprop %s %s" % (k, CONFIG["fake_brand"]))
-        brand = shell(adb, "getprop ro.product.manufacturer")
-        oaid = shell(adb, "getprop persist.oaid")
-        if CONFIG["fake_brand"].lower() in brand.lower() and oaid_value in oaid:
-            log("OAID 环境已就绪（brand=%s, oaid=%s…）" % (brand, oaid[:8]))
-            return
-        log("  属性未生效（brand=%r），重试 %d/8…" % (brand, i + 1))
-        time.sleep(4)
-    log("⚠ OAID 环境异常（brand=%r, oaid=%r）—— 广告可能无填充" % (brand, oaid[:12]))
-
 
 def _u2_connect(adb):
     """uiautomator2 连设备；server 抽风（10061 拒绝连接）就重启专属 server 再试。
@@ -377,6 +441,36 @@ def _u2_connect(adb):
             pass
         time.sleep(3)
     raise last
+
+
+def ensure_keep_alive_off():
+    """关掉 MuMu 的「应用保活」。
+
+    12-06 实测（用户「每次自己启动都失败」的真凶之一）：app_keptlive=true 时，
+    MuMu 会把**每个新启动的 App** 挪到一块独立的虚拟屏上（dumpsys 里
+    displayId=2/3/4…，屏幕名 mumuscreenNNN），而 adb 的 uiautomator 只能看到
+    displayId=0（MuMu 桌面）。于是脚本抓到的永远是桌面，必然
+    「✗ 未找到「看广告」入口」；用明日方舟做对照也一样被分到新屏，说明不是
+    外星仔特有。把 app_keptlive 设为 false 并重启模拟器后，App 立刻回到 0 号屏。
+
+    返回 True 表示这次改过设置（调用方要提示用户重启模拟器）。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        mumu = cfg.mumu_manager()
+    except Exception:
+        return False
+    idx = str(cfg.vmindex())
+    r = run([mumu, "setting", "-v", idx, "-k", "app_keptlive"], timeout=20)
+    out = (r.stdout or "") + (r.stderr or "")
+    if '"true"' not in out.lower():
+        return False
+    run([mumu, "setting", "-v", idx, "-k", "app_keptlive", "-val", "false"], timeout=20)
+    log("已关闭 MuMu 的「应用保活」—— 它会把 App 挪到独立虚拟屏上跑，"
+        "adb 只能看 0 号屏，脚本就会一直找不到「看广告」。")
+    log("  这个改动要重启一次模拟器才生效。")
+    return True
 
 
 def connect():
