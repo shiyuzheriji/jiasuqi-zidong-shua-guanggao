@@ -127,14 +127,15 @@ python -m venv .venv
 3  查看 PC 端「退出自动暂停」守护状态
 4  诊断（卡住 / 连不上 / 报错时先跑这个）
 5  打开运行日志
-6  退出
+6  停止正在跑的刷时长（随时可停，进度不丢）
+7  退出
 ```
 
 也可以带参数直接执行，方便挂计划任务：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\外星仔一键工具.ps1 -Action run
-# 可选：run / state / guard / diag
+# 可选：run / state / guard / stop / diag
 ```
 
 > ⚠️ 这个 `.ps1` 必须存为 **UTF-8 with BOM**，否则 Windows PowerShell 5.1 会按 GBK 解析，报「字符串缺少终止符」之类的语法错误。
@@ -169,6 +170,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\外星仔一键工具.ps1 
 | `--dry-run` | 只连接、起 App、看界面，不点广告 |
 | `--diagnose` | 打印环境现场，退出 |
 | `--state` | 打印今日进度，退出 |
+| `--stop` | **叫停正在跑的实例**：先让它自己收工（写状态、关模拟器），8 秒不退才强杀进程树 |
 | `--no-update` | 跳过 App 自更新 |
 
 ---
@@ -243,6 +245,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\外星仔一键工具.ps1 
 ---
 
 ## 更新日志
+
+### v1.1.2（2026-12-08）
+- 新增 **中途停止**：菜单 6 或 `--stop`，先写停止标记让实例在下一个等待点收工（状态落盘、按需关模拟器），8 秒不退才 `taskkill /F /T` 强杀；每轮都存过进度，强杀也不丢额度。
+- 所有长等待（无填充 160 秒、轮次间隔、重试前）都改成可打断的 `_sleep()`，不再出现「点了停止还要等两分钟」。
+- `--stop` 的 pid 校验加严：锁文件里的 pid 必须「活着 + 映像名是 python」才动手，避免 pid 复用误杀；`tasklist` 被权限拒绝时宁可不动手。
+- `--stop` 结束会清掉停止标记与锁文件，不会留下「下次一开就自己停」的坑。
 
 ### v1.1.1（2026-12-06）
 - 修复 adb 服务端因写不了 `%TEMP%\adb.log` 而自杀的问题：改用 `ANDROID_ADB_LOG_PATH` → `output\adb_daemon.log`，`%TEMP%` 不可写时切换 `TEMP/TMP`。

@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 
@@ -24,6 +25,39 @@ RUN_NAME = "EtalienDailyCheckin"
 # 说明是广告联盟限流，不该算进「今天试了 6 次就别试了」的额度 —— 否则
 # 半夜连着试几次无填充，白天有广告了反而被锁死（12-05 上午就踩了这个）。
 _seen_ad = {"v": False, "nofill": False}
+
+
+class _Stop(Exception):
+    """收到「停止」请求：从等待里钻出来，走到正常收尾（写状态、关模拟器）。"""
+
+
+def _stop_requested():
+    return os.path.exists(CONFIG["stop_file"])
+
+
+def _request_stop():
+    try:
+        with open(CONFIG["stop_file"], "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        return True
+    except Exception:
+        return False
+
+
+def _clear_stop():
+    try:
+        os.remove(CONFIG["stop_file"])
+    except Exception:
+        pass
+
+
+def _sleep(sec):
+    """可打断的等待：菜单 6 / --stop 不必等一整轮跑完。"""
+    t0 = time.time()
+    while time.time() - t0 < sec:
+        if _stop_requested():
+            raise _Stop()
+        time.sleep(0.5)
 
 
 def _pid_alive(pid):
@@ -415,6 +449,76 @@ def cmd_uninstall():
         print("移除失败:", e)
 
 
+def _looks_like_python(pid):
+    """确认这个 pid 真的是 python/pythonw —— 锁文件可能是旧的，pid 会被系统复用。
+
+    只靠 _pid_alive 判断，有可能把一个恰好复用了同号 pid 的无关进程杀掉，
+    所以这里再核一遍映像名；拿不到进程列表时按「是」处理（宁可停不掉，别误杀）。
+    """
+    try:
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH", "/FO", "CSV"],
+                             capture_output=True, timeout=10)
+        text = (out.stdout or b"").decode("gbk", "replace").strip()
+        if not text:
+            return True
+        # 沙箱/受限权限下 tasklist 会直接回「拒绝访问」，那不是「没有这个进程」
+        m = re.search(r'"([^"]+\.exe)"', text)
+        if not m:
+            return True
+        return "python" in m.group(1).lower()
+    except Exception:
+        return True
+
+
+def cmd_stop():
+    """中途停止正在跑的「刷时长」（菜单 6 / --stop）。
+
+    先写停止文件让它在下一次等待/下一轮之前自己收工（会正常写状态、关模拟器），
+    8 秒还不退再 taskkill /F /T 强杀 —— 每轮结束都存过分，强杀也不丢已刷到的额度。
+    """
+    pid = 0
+    try:
+        with open(CONFIG["lock_file"], "r", encoding="utf-8") as f:
+            pid = int((f.read() or "0").strip())
+    except Exception:
+        pid = 0
+
+    if not pid or not _pid_alive(pid) or not _looks_like_python(pid):
+        _clear_stop()
+        try:
+            os.remove(CONFIG["lock_file"])
+        except Exception:
+            pass
+        log("没有正在跑的「刷时长」（当前没有活动实例）。")
+        return 0
+
+    log("发现正在跑的实例 pid=%d，正在让它收工…" % pid)
+    _request_stop()
+    for _ in range(16):
+        time.sleep(0.5)
+        if not _pid_alive(pid):
+            break
+    else:
+        log("  8 秒没退，强制结束进程树 pid=%d" % pid)
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, timeout=20)
+        except Exception:
+            pass
+        time.sleep(1)
+
+    if _pid_alive(pid):
+        log("✗ 没能结束 pid=%d，请到任务管理器里结束 python.exe。" % pid)
+        return 1
+    try:
+        os.remove(CONFIG["lock_file"])
+    except Exception:
+        pass
+    _clear_stop()
+    log("已停止（pid=%d）。已刷到的额度不会丢，下次接着补。" % pid)
+    return 0
+
+
 def cmd_diagnose():
     """打印一份现场报告（纯只读：不连模拟器、不点任何东西、不写状态）。
 
@@ -528,7 +632,12 @@ def main():
     ap.add_argument("--manual", action="store_true",
                     help="手动运行（菜单/双击图标）：无视「今天已试过 N 次」的上限。"
                          "上限只用来挡住自动补跑的无限重试，不该挡住用户自己点。")
+    ap.add_argument("--stop", action="store_true",
+                    help="中途停止正在跑的实例（菜单 6）。不会丢已刷到的额度。")
     args = ap.parse_args()
+
+    if args.stop:
+        return cmd_stop()
 
     if args.diagnose:
         return cmd_diagnose()
@@ -580,6 +689,7 @@ def main():
         return 1
 
     ensure_keep_alive_off()
+    _clear_stop()          # 上一次点「停止」留下的标记，别让这次一开局就收工
 
     d, adb = connect()
 
@@ -646,6 +756,9 @@ def main():
                     % (used / 60.0, CONFIG["run_budget"] // 60))
                 break
             log("--- 第 %d 轮 ---" % i)
+            if _stop_requested():
+                log("✗ 收到停止请求（菜单 6 / --stop），收工（已完成的额度不会丢）")
+                break
             _seen_ad["nofill"] = False
             skips = 0
             status, snap = "fail", cur
@@ -656,11 +769,11 @@ def main():
                     if _seen_ad["nofill"]:
                         wait = CONFIG["ad_no_fill_wait"]
                         log("  联盟还没放量，等 %ds 再请求…" % wait)
-                        time.sleep(wait)
+                        _sleep(wait)
                         _seen_ad["nofill"] = False
                     else:
                         log("  重试 #%d" % attempt)
-                        time.sleep(3)
+                        _sleep(3)
                     ui.punch_home(d)
                 status, snap = run_round(d, adb, cfg.serial())
                 if status == "skip" and skips < CONFIG["bad_ad_max_skip"]:
@@ -683,7 +796,7 @@ def main():
                 if error >= 2:
                     log("接口一直读不到进度，停止（不猜、不误判；已完成的额度不会丢）")
                     break
-                time.sleep(5)
+                _sleep(5)
                 continue
             else:
                 fail += 1
@@ -698,7 +811,7 @@ def main():
             if i < args.rounds:
                 gap = random.uniform(*CONFIG["round_gap"])
                 log("  间隔 %.0fs（模拟真人节奏）" % gap)
-                time.sleep(gap)
+                _sleep(gap)
 
         # 只有真的拿到过广告才算「今天试过一次」；全程无填充不算 —— 那是联盟限流，
         # 拿它去顶每日上限，会让白天有广告的时候反而跑不了（12-05 上午踩过）。
@@ -714,6 +827,18 @@ def main():
             done_today = progress.all_done(final["stages"])
         log("===== 结束：成功 %d 轮，失败 %d 轮，%s，%s ====="
             % (ok, fail, snapshot, "已全部看完" if done_today else "未看完"))
+    except _Stop:
+        # 菜单 6 / --stop：不必等一整轮跑完，下一轮或下一次等待就收工。
+        log("✗ 收到停止请求，按当前进度收工 …")
+        try:
+            snap2 = progress.fetch(adb, cfg.serial())
+            snapshot = progress.fmt(snap2)
+            if snap2["ok"] and not done_today:
+                done_today = progress.all_done(snap2["stages"])
+            log("===== 已停止：当前 %s，%s ====="
+                % (snapshot, "已全部看完" if done_today else "未看完，下次接着补"))
+        except Exception:
+            pass
     finally:
         if started:
             state.save(date=today, all_done=done_today, progress=snapshot)

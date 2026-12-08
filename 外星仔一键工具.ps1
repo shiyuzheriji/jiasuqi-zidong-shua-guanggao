@@ -1,7 +1,5 @@
 ﻿# 外星仔加速器 · 一键工具（控制台菜单）
-# 放在仓库根目录，双击或右键「使用 PowerShell 运行」即可；也可带参数：run / state / guard / diag
-#
-# 注意：本文件必须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会按 GBK 解析导致乱码报错。
+# 双击桌面快捷方式即可打开；也可以带参数直接跑：run / state / guard / diag
 
 [CmdletBinding()]
 param([string]$Action = "")
@@ -10,20 +8,14 @@ param([string]$Action = "")
 $OutputEncoding = [Text.Encoding]::UTF8
 $env:PYTHONIOENCODING = "utf-8"
 
-$Root = $PSScriptRoot
-if (-not $Root) { $Root = (Get-Location).Path }
+$Root = "D:\DSH工作区\etalien-toolkit\etalien-toolkit-main"
+$Py   = Join-Path $Root ".venv\Scripts\python.exe"
 
-# 优先用仓库里的 .venv，其次退回系统 python
-$Py = Join-Path $Root ".venv\Scripts\python.exe"
 if (-not (Test-Path $Py)) {
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $cmd) {
-        Write-Host "找不到 Python：既没有 .venv\Scripts\python.exe，PATH 里也没有 python。" -ForegroundColor Red
-        Write-Host "先按 README 的「安装」一节创建虚拟环境并装依赖。"
-        if (-not $Action) { Read-Host "按回车退出" }
-        exit 1
-    }
-    $Py = $cmd.Source
+    Write-Host "找不到 Python 环境：$Py" -ForegroundColor Red
+    Write-Host "请确认 etalien-toolkit-main\.venv 还在原位。"
+    if (-not $Action) { Read-Host "按回车退出" }
+    exit 1
 }
 
 Set-Location $Root
@@ -38,9 +30,9 @@ function Show-Header {
 
 function Do-Run {
     Show-Header "开始刷今天的加速时长"
-    Write-Host "自动完成：启动模拟器 → 进 App → 看广告 → 关浮层/落地页 → 点跳过 → 核对时长"
-    Write-Host "全程会持续打印进度（每几秒一行），停住不动就是真卡了。"
-    Write-Host "结束后模拟器保持运行。按 Ctrl+C 可随时中止。"
+    Write-Host "自动完成：启动模拟器 → 看广告 → 关掉挡路的浮层 → 点跳过 → 核对时长"
+    Write-Host "中途会一直打印进度（每几秒一行），停住不动就是真卡了。"
+    Write-Host "结束后模拟器会保持运行。"
     Write-Host ""
     $t0 = Get-Date
     & $Py "src\scripts\adwatch.py" --keep-emulator --manual
@@ -48,7 +40,7 @@ function Do-Run {
     Write-Host ""
     Write-Host ("用时 {0:N0} 秒，退出码 {1}" -f ((Get-Date) - $t0).TotalSeconds, $code) -ForegroundColor DarkGray
     if ($code -ne 0) {
-        Write-Host "这次没跑通 —— 按 4「诊断」看现场，或把上面的文字贴到 issue 里。" -ForegroundColor Yellow
+        Write-Host "这次没跑通 —— 按 4「诊断」可以把现场一次看全，或把上面的文字发给我。" -ForegroundColor Yellow
     }
     Write-Host "日志：$Root\output\adwatch.log" -ForegroundColor DarkGray
 }
@@ -68,6 +60,16 @@ function Do-Guard {
 function Do-Diag {
     Show-Header "诊断（只读，不会点任何东西）"
     & $Py "src\scripts\adwatch.py" --diagnose
+    Write-Host ""
+    Write-Host "把整屏文字复制发给我，就能直接定位问题。" -ForegroundColor DarkGray
+}
+
+function Do-Stop {
+    Show-Header "停止正在跑的「刷时长」"
+    & $Py "src\scripts\adwatch.py" --stop
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "没停掉的话：任务管理器 → 详细信息 → 结束 python.exe。" -ForegroundColor Yellow
+    }
 }
 
 function Do-Log {
@@ -81,21 +83,23 @@ switch ($Action.ToLower()) {
     "state" { Do-State; exit 0 }
     "guard" { Do-Guard; exit 0 }
     "diag"  { Do-Diag;  exit 0 }
+    "stop"  { Do-Stop;  exit 0 }
 }
 
 while ($true) {
     Clear-Host
     Write-Host ""
-    Write-Host "  外星仔加速器 · 一键工具" -ForegroundColor Cyan
+    Write-Host "  ███  外星仔加速器 · 一键工具" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "   1  刷今天的加速时长（自动看广告，无人值守）"
+    Write-Host "   1  刷今天的加速时长（自动看广告，全程无人值守）"
     Write-Host "   2  查看今天的进度和剩余时长"
     Write-Host "   3  查看 PC 端「退出自动暂停」守护状态"
     Write-Host "   4  诊断（卡住 / 连不上 / 报错时先跑这个）"
     Write-Host "   5  打开运行日志"
-    Write-Host "   6  退出"
+    Write-Host "   6  停止正在跑的「刷时长」（不会丢已刷到的额度）"
+    Write-Host "   7  退出"
     Write-Host ""
-    $c = Read-Host "   请选择 [1-6]"
+    $c = Read-Host "   请选择 [1-7]"
 
     switch ($c) {
         "1" { Clear-Host; Do-Run;   Write-Host ""; Read-Host "按回车返回菜单" | Out-Null }
@@ -103,7 +107,8 @@ while ($true) {
         "3" { Clear-Host; Do-Guard; Write-Host ""; Read-Host "按回车返回菜单" | Out-Null }
         "4" { Clear-Host; Do-Diag;  Write-Host ""; Read-Host "按回车返回菜单" | Out-Null }
         "5" { Do-Log }
-        "6" { exit 0 }
+        "6" { Clear-Host; Do-Stop;  Write-Host ""; Read-Host "按回车返回菜单" | Out-Null }
+        "7" { exit 0 }
         default { }
     }
 }

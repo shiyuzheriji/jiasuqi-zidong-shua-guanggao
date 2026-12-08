@@ -111,6 +111,9 @@ CONFIG = {
     # 单实例锁：两个窗口同时跑会互相 kill 掉对面的 adb server，
     # 两边都表现为「连不上模拟器」（实测 12-05 00:53 那次）。
     "lock_file": os.path.join(OUT_DIR, "adwatch.lock"),
+    # 停止标记：菜单 6 / --stop 写这个文件，跑着的那个在下一次等待或下一轮
+    # 之前自己收工（正常写状态、关模拟器），不用等一整轮跑完。
+    "stop_file": os.path.join(OUT_DIR, "adwatch.stop"),
 }
 
 log = make(lambda: CONFIG["log_file"])
